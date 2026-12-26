@@ -343,13 +343,13 @@ function restschuld(p, d) {
   for (let i = 0, n = ymDiff(l.d.slice(0, 7), d.slice(0, 7)); i < n && r > 0; i++) r = Math.max(0, r * (1 + z) - rate);
   return r;
 }
-// Sammelkarten-Depot (tcg/): gleiche Regeln wie dort. Wert = letzter Preis × Menge; Abgänge (verkauft, geöffnet, gedraftet) zählen ab ihrem Datum nicht mehr
-const TCG_ABGANG = { verkauft: 'verkauf', geoeffnet: 'geoeffnet', gedraftet: 'gedraftet' };
+// Sammelkarten-Depot (tcg/): gleiche Regeln wie dort. Wert = letzter Preis × Menge; Abgänge (verkauft, gedraftet, in Sammlung, anderweitig) zählen ab ihrem Datum nicht mehr, geplante Karten erst ab dem Kauf
+const TCG_ABGANG = { verkauft: 'verkauf', geoeffnet: 'geoeffnet', gedraftet: 'gedraftet', sammlung: 'sammlung', anderweitig: 'anderweitig' };
 const tcgPreise = p => Object.entries(p.preise || {}).filter(([, v]) => typeof v === 'number' && isFinite(v)).sort((a, b) => a[0] < b[0] ? -1 : 1);
 const tcgPreis = (p, d) => { let r = null; for (const [k, v] of tcgPreise(p)) if (!d || k <= d) r = { d: k, v }; return r; };
 const tcgMenge = p => typeof p.menge === 'number' && p.menge > 0 ? p.menge : 1;
 const tcgEinsatz = p => (typeof p.einstand === 'number' ? p.einstand : tcgPreise(p)[0]?.[1] ?? 0) * tcgMenge(p);
-const tcgWeg = (p, d) => { const k = TCG_ABGANG[p.status]; if (!k) return false; const g = p[k]?.datum; if (g) return g <= d; const l = tcgPreis(p); return !l || d > l.d; };
+const tcgWeg = (p, d) => { if (p.status === 'geplant' || (p.gekauft?.datum && p.gekauft.datum > d)) return true; const k = TCG_ABGANG[p.status]; if (!k) return false; const g = p[k]?.datum; if (g) return g <= d; const l = tcgPreis(p); return !l || d > l.d; };
 // „Gehört“ kann eine Person (Text) oder mehrere (Liste) sein; leer = Familie / gemeinsam
 const persIds = v => Array.isArray(v) ? v : v ? [v] : [];
 const personName = v => persIds(v).map(id => S.personen.find(p => p.id === id)?.name).filter(Boolean).join(', ');
@@ -945,7 +945,7 @@ function viewSammelkarten(b) {
   const h = heute(), V = VORLAGEN.tcg, ps = positionen(b), bestand = ps.filter(p => !tcgWeg(p, h));
   const w = bausteinWert(b), e = bestand.reduce((s, p) => s + tcgEinsatz(p), 0);
   const x = new Date(), montag = new Date(x.getFullYear(), x.getMonth(), x.getDate() - (x.getDay() + 6) % 7, 12).toISOString().slice(0, 10);
-  const faellig = bestand.filter(p => { const l = tcgPreis(p); return !l || l.d < (p.intervall === 'monat' ? h.slice(0, 8) + '01' : montag); }).length;
+  const faellig = ps.filter(p => p.status === 'geplant' || !tcgWeg(p, h)).filter(p => { const l = tcgPreis(p); return !l || l.d < (p.intervall === 'monat' ? h.slice(0, 8) + '01' : montag); }).length;
   const letzt = bestand.map(p => tcgPreis(p)?.d).filter(Boolean).sort().at(-1);
   const kats = [['sealed', 'Sealed'], ['single', 'Singles'], ['collection', 'Collections']];
   const gruppen = kats.map(([k, l]) => [l, bestand.filter(p => p.kat === k)]).concat([['Sonstige', bestand.filter(p => !kats.some(([k]) => k === p.kat))]]).filter(g => g[1].length);
