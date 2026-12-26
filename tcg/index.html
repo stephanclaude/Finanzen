@@ -127,7 +127,11 @@ a { color: var(--accent); }
 .row .meta { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .row .pl { font-family: var(--font-num); font-size: 12px; text-align: right; }
 .empty { padding: 28px 18px; text-align: center; color: var(--muted); background: var(--surface); border: 1px dashed var(--line); border-radius: var(--r); }
-.stale { color: var(--warn); }
+.stale, .row .meta.stale { color: var(--warn); }
+.goal { padding: 12px 16px; border-top: 1px solid var(--line); background: var(--sunk); display: grid; gap: 8px; }
+.goal-t { display: flex; justify-content: space-between; gap: 12px; }
+.goal .bar { background: var(--line); }
+.row.plan .name, .row.plan .val { color: var(--muted); }
 
 /* Wochenpflege */
 .pf-head { display: grid; gap: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 16px; }
@@ -345,17 +349,29 @@ a { color: var(--accent); }
   const qty = p => (typeof p.menge === 'number' && p.menge > 0) ? p.menge : 1;
   const cost = p => { const e = typeof p.einstand === 'number' ? p.einstand : (firstEntry(p)?.v ?? 0); return e * qty(p); };
   const value = p => { const l = lastAt(p); return l ? l.v * qty(p) : 0; };
-  // Abgänge: verkauft (Erlös) oder geöffnet (Erlös 0, Einsatz ist im Sealed-Bereich verloren)
-  // gedraftet: für einen Draft geöffnet, Beiträge der Mitspieler zählen als Erlös. Verkäufe stehen in den Abgängen, zählen aber nicht zur Bilanz.
-  const GONE = { verkauft: 'verkauft', geoeffnet: 'geöffnet', gedraftet: 'gedraftet' };
-  const isOpened = p => p.status === 'geoeffnet';
-  const isDrafted = p => p.status === 'gedraftet';
-  const isSale = p => p.status === 'verkauft';
-  const isSold = p => !!GONE[p.status];
-  // Vorerst zählt kein Abgang zur Bilanz: das Depot erfasst nur den Bestand; Abgänge stehen zur Nachverfolgung mit ihrem G/V da
-  const inBilanz = () => false;
-  const proceeds = p => isOpened(p) ? 0 : isDrafted(p) ? (p.gedraftet?.erloes ?? 0) : (p.verkauf?.preis ?? 0);
-  const goneDate = p => (isOpened(p) ? p.geoeffnet?.datum : isDrafted(p) ? p.gedraftet?.datum : p.verkauf?.datum) || null;
+  // Abgänge: raus aus der Bilanz, bleiben zur Nachverfolgung sichtbar. Vier Arten:
+  // verkauft (Erlös nur als Notiz), gedraftet (Beiträge − Einsatz), sammlung (Einzelkarten − Sealed-Wert), anderweitig (ohne Plus/Minus)
+  const GONE = { verkauft: 'verkauft', gedraftet: 'gedraftet', sammlung: 'in Sammlung', anderweitig: 'anderweitig' };
+  const GONE_LABEL = { verkauft: 'Verkauft', gedraftet: 'Gedraftet', sammlung: 'In Sammlung', anderweitig: 'Anderweitig' };
+  const GONE_HINT = {
+    verkauft: 'Kommt aus der Bilanz, ohne Plus/Minus. Der Erlös ist freiwillig und dient nur zum Nachschauen.',
+    gedraftet: 'Kommt aus der Bilanz. Beiträge der Mitspieler minus Einsatz ergeben das Plus oder Minus unter „Gedraftet“.',
+    sammlung: 'Kommt aus der Bilanz. Wert der Einzelkarten minus Wert des Sealed-Produkts ergibt das Plus oder Minus. Den Kartenwert kannst du auch später nachtragen.',
+    anderweitig: 'Kommt aus der Bilanz, ohne Plus/Minus. Zum Beispiel verschenkt oder getauscht.',
+  };
+  const goneType = p => p.status === 'geoeffnet' ? 'sammlung' : GONE[p.status] ? p.status : ''; // 'geoeffnet' ist der alte Name von 'sammlung'
+  const isSold = p => !!goneType(p);
+  // Geplant: noch nicht im Besitz, zählt nirgends mit. Feld `ziel` fasst geplante und vorhandene Karten zu einem Sammelziel zusammen
+  const isPlanned = p => p.status === 'geplant';
+  const isHeld = p => !isSold(p) && !isPlanned(p);
+  const zielOf = p => p.ziel || (isPlanned(p) ? 'Wunschliste' : '');
+  const isNum = v => typeof v === 'number' && isFinite(v);
+  const goneAmount = p => { const v = { verkauft: p.verkauf?.preis, gedraftet: p.gedraftet?.erloes ?? 0, sammlung: p.sammlung?.karten }[goneType(p)]; return isNum(v) ? v : null; };
+  const sealedVal = p => isNum(p.sammlung?.sealed) ? p.sammlung.sealed : lastAt(p) ? value(p) : cost(p);
+  const goneBase = p => goneType(p) === 'sammlung' ? sealedVal(p) : cost(p);
+  // Plus/Minus eines Abgangs; null = diese Art hat keines oder der Kartenwert fehlt noch
+  const goneGv = p => { const a = goneAmount(p); return a != null && ['gedraftet', 'sammlung'].includes(goneType(p)) ? a - goneBase(p) : null; };
+  const goneDate = p => { const k = goneType(p); return (k === 'verkauft' ? p.verkauf : k === 'sammlung' ? (p.sammlung || p.geoeffnet) : p[k])?.datum || null; };
   const goneBy = (p, d) => { if (!isSold(p)) return false; const g = goneDate(p); if (g) return g <= d; const l = lastAt(p); return !l || d > l.d; };
   const gameOk = p => S.game === 'alle' || p.spiel === S.game;
 
@@ -398,6 +414,7 @@ a { color: var(--accent); }
 
   // Wertverlauf: pro Woche (Sonntag) der Wert aller Positionen, die zu dem Zeitpunkt schon einen Preis hatten
   function series(list) {
+    list = list.filter(p => !isPlanned(p));
     const dates = new Set();
     const t = today();
     for (const p of list) for (const [d] of entries(p)) {
@@ -409,6 +426,7 @@ a { color: var(--accent); }
       for (const p of list) {
         const l = lastAt(p, d); if (!l) continue;
         if (goneBy(p, d)) continue;
+        if (p.gekauft?.datum && p.gekauft.datum > d) continue; // Preise aus der Planungszeit zählen nicht
         wert += l.v * qty(p); einsatz += cost(p); n++;
       }
       return { d, wert, einsatz, n };
@@ -451,22 +469,20 @@ a { color: var(--accent); }
       view.innerHTML = `<div class="empty"><h2 style="font-size:1.1rem;margin-bottom:6px">Noch keine Positionen</h2>Lege unter <b>Neu</b> dein erstes Produkt an. Danach erscheinen hier Gesamtwert, Wertkurve und die Kategorien Sealed, Singles und Collections.</div>`;
       return;
     }
-    const held = all.filter(p => !isSold(p));
+    const held = all.filter(isHeld);
+    const goals = goalsOf(all);
     const wert = held.reduce((s, p) => s + value(p), 0);
     const einsatz = held.reduce((s, p) => s + cost(p), 0);
     const ser = series(all);
     const prev = ser.length > 1 ? ser[ser.length - 2] : null;
     const lastD = held.map(p => lastAt(p)?.d).filter(Boolean).sort().pop();
     const sold = all.filter(isSold);
-    const realizedOf = ps => ps.reduce((s, p) => s + (proceeds(p) - cost(p)), 0);
-    const realized = realizedOf(sold.filter(inBilanz));
 
     let h = `<section class="hero">
       <div class="hero-figs">
         <div class="fig"><span class="lab">Depotwert</span><span class="big">${eur.format(wert)}</span></div>
         <div class="fig"><span class="lab">Einsatz</span><span class="v">${eur.format(einsatz)}</span></div>
         <div class="fig"><span class="lab">G/V offen</span><span class="v">${plText(wert - einsatz, einsatz)}</span></div>
-        ${sold.some(inBilanz) ? `<div class="fig"><span class="lab">G/V realisiert</span><span class="v">${plText(realized, 0)}</span></div>` : ''}
         ${prev ? `<div class="fig"><span class="lab">seit ${fmtD(prev.d)}</span><span class="v">${plText(wert - prev.wert, prev.wert)}</span></div>` : ''}
       </div>
       <div class="chart" id="chart"></div>
@@ -484,12 +500,12 @@ a { color: var(--accent); }
           <span class="sub">Einsatz ${eur.format(e)}</span>
           <span class="sub2">${plText(w - e, e)}</span>
           ${(() => { const g = sold.filter(p => p.kat === c.key); if (!g.length) return '';
-            const parts = Object.entries(GONE).map(([k, l]) => { const n = g.filter(p => p.status === k).length; return n ? `${n} ${l}` : ''; }).filter(Boolean).join(', ');
-            const b = g.filter(inBilanz);
-            return `<span class="sub">Abgänge: ${parts}</span><span class="sub2">${b.length ? 'realisiert ' + plText(realizedOf(b), 0) : ''}</span>`; })()}
+            const parts = Object.entries(GONE).map(([k, l]) => { const n = g.filter(p => goneType(p) === k).length; return n ? `${n} ${l}` : ''; }).filter(Boolean).join(', ');
+            return `<span class="sub">Abgänge: ${parts}</span><span class="sub2"></span>`; })()}
+          ${c.key === 'collection' ? goals.map(g => `<span class="sub">Ziel: ${esc(g.name)} · ${g.have.length} von ${g.have.length + g.open.length}</span><span class="sub2 muted">${g.open.length ? goalRest(g) : 'komplett'}</span>`).join('') : ''}
         </button>`;
       if (open) {
-        if (!items.length) h += `<div class="row" style="cursor:default"><span class="meta">Noch nichts erfasst.</span></div>`;
+        if (!items.length && !(c.key === 'collection' && goals.length)) h += `<div class="row" style="cursor:default"><span class="meta">Noch nichts erfasst.</span></div>`;
         const groups = new Map();
         for (const p of items) { const g = p.gruppe || GAME_LABEL[p.spiel] || 'Sonstige'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
         for (const [g, ps] of groups) {
@@ -498,6 +514,7 @@ a { color: var(--accent); }
           if (groups.size > 1) h += `<div class="grp"><span>${esc(g)}</span><span class="num">${eur0.format(gw)}</span></div>`;
           for (const p of ps) h += rowHtml(p);
         }
+        if (c.key === 'collection') for (const g of goals) h += goalHtml(g);
       }
       h += `</section>`;
     }
@@ -505,21 +522,54 @@ a { color: var(--accent); }
 
     if (sold.length) {
       h += `<h3 class="section-t">Abgänge <span class="muted" style="font-size:.85rem;font-weight:400">zur Nachverfolgung, nicht in der Bilanz</span></h3><section class="cat">`;
-      for (const [k, label] of [['gedraftet', 'Gedraftet'], ['geoeffnet', 'Geöffnet'], ['verkauft', 'Verkauft']]) {
-        const ps = sold.filter(p => p.status === k);
+      let first = true;
+      for (const k of ['gedraftet', 'sammlung', 'verkauft', 'anderweitig']) {
+        const ps = sold.filter(p => goneType(p) === k);
         if (!ps.length) continue;
-        h += `<div class="grp" style="border-top:0"><span>${label}</span><span class="num">${plText(realizedOf(ps), 0)}</span></div>`;
+        const rated = ps.filter(p => goneGv(p) != null);
+        const sum = rated.length ? plText(rated.reduce((s, p) => s + goneGv(p), 0), 0) : '';
+        h += `<div class="grp"${first ? ' style="border-top:0"' : ''}><span>${GONE_LABEL[k]} · ${ps.length}</span><span class="num">${sum}</span></div>`;
+        first = false;
         for (const p of ps.sort((a, b) => (goneDate(b) || '').localeCompare(goneDate(a) || '') || a.name.localeCompare(b.name))) {
-          const g = proceeds(p) - cost(p);
-          const when = goneDate(p) ? fmtD(goneDate(p)) : 'Datum unbekannt';
-          h += `<button class="row" data-id="${esc(p.id)}"><span class="name"><span class="dot ${esc(p.spiel)}"></span>${esc(p.name)}</span><span class="val">${isOpened(p) ? 'geöffnet' : eur.format(proceeds(p))}</span>
-            <span class="meta">${GONE[k]} ${when} · Einsatz ${eur.format(cost(p))}</span><span class="pl">${plText(g, cost(p))}</span></button>`;
+          const a = goneAmount(p), gv = goneGv(p), when = goneDate(p) ? fmtD(goneDate(p)) : 'Datum unbekannt';
+          const base = k === 'sammlung' ? 'Sealed-Wert ' + eur.format(sealedVal(p)) : 'Einsatz ' + eur.format(cost(p));
+          h += `<button class="row" data-id="${esc(p.id)}"><span class="name"><span class="dot ${esc(p.spiel)}"></span>${esc(p.name)}</span><span class="val">${a != null ? eur.format(a) : '–'}</span>
+            <span class="meta">${when} · ${base}</span><span class="pl">${gv != null ? plText(gv, goneBase(p)) : k === 'sammlung' ? '<span class="stale">Kartenwert fehlt</span>' : ''}</span></button>`;
         }
       }
       h += `</section>`;
     }
     view.innerHTML = h;
     drawChart(document.getElementById('chart'), ser);
+  }
+
+  // Sammelziele: vorhandene Karten (egal in welcher Kategorie) und geplante Karten mit demselben `ziel`
+  function goalsOf(list) {
+    const m = new Map();
+    for (const p of list) {
+      const z = zielOf(p); if (!z || isSold(p)) continue;
+      if (!m.has(z)) m.set(z, { name: z, have: [], open: [] });
+      m.get(z)[isPlanned(p) ? 'open' : 'have'].push(p);
+    }
+    const by = (a, b) => (a.details || '').localeCompare(b.details || '', 'de', { numeric: true }) || a.name.localeCompare(b.name);
+    for (const g of m.values()) { g.have.sort((a, b) => a.name.localeCompare(b.name)); g.open.sort(by); }
+    return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+  function goalRest(g) {
+    const priced = g.open.filter(p => lastAt(p)), miss = g.open.length - priced.length;
+    if (!priced.length) return 'noch keine Preise';
+    return `noch ca. ${eur0.format(priced.reduce((s, p) => s + value(p), 0))}${miss ? ` (${miss} ohne Preis)` : ''}`;
+  }
+  function goalHtml(g) {
+    const n = g.have.length + g.open.length;
+    let h = `<div class="goal"><div class="goal-t"><b>${esc(g.name)}</b><span class="num">${g.have.length} von ${n}</span></div>
+      <div class="bar"><span style="width:${g.have.length / n * 100}%"></span></div>
+      <div class="hint">${g.open.length ? `${goalRest(g)}. Geplante Karten zählen nicht zum Depotwert.` : 'Komplett.'}</div></div>`;
+    for (const p of g.have) h += `<button class="row" data-id="${esc(p.id)}"><span class="name"><span class="dot ${esc(p.spiel)}"></span>${esc(p.name)}</span><span class="val">${lastAt(p) ? eur.format(value(p)) : '–'}</span>
+      <span class="meta">${esc([p.details, 'zählt unter ' + (CATS.find(c => c.key === p.kat)?.label || '')].filter(Boolean).join(' · '))}</span><span class="pl gain">✓ im Besitz</span></button>`;
+    for (const p of g.open) { const l = lastAt(p); h += `<button class="row plan" data-id="${esc(p.id)}"><span class="name"><span class="dot ${esc(p.spiel)}"></span>${esc(p.name)}</span><span class="val">${l ? eur.format(value(p)) : '–'}</span>
+      <span class="meta${isDue(p) ? ' stale' : ''}">${esc([p.details, l ? 'Stand ' + fmtD(l.d) : 'noch kein Preis'].filter(Boolean).join(' · '))}${isDue(p) && l ? ' · fällig' : ''}</span><span class="pl muted">geplant</span></button>`; }
+    return h;
   }
 
   function rowHtml(p) {
@@ -594,7 +644,7 @@ a { color: var(--accent); }
       const f = p.link ? filtersFromLink(p.link) : [];
       h += `<article class="pf" data-id="${esc(p.id)}">
         <div class="t"><span class="dot ${esc(p.spiel)}"></span>${esc(p.name)}</div>
-        <div class="info"><span>${esc(CATS.find(c => c.key === p.kat)?.label || '')}${p.intervall === 'monat' ? ' · monatlich' : ''}${p.details ? ' · ' + esc(p.details) : ''}</span>
+        <div class="info"><span>${isPlanned(p) ? 'Geplant: ' + esc(zielOf(p)) : esc(CATS.find(c => c.key === p.kat)?.label || '')}${p.intervall === 'monat' ? ' · monatlich' : ''}${p.details ? ' · ' + esc(p.details) : ''}</span>
           <span>zuletzt <b class="num">${l ? eur.format(l.v) : '–'}</b> am ${fmtD(l?.d)}</span>
           ${f.length ? `<span class="flt">${f.map(x => `<span>${esc(x)}</span>`).join('')}</span>` : ''}</div>
         <form class="act" data-save="${esc(p.id)}">
@@ -622,6 +672,7 @@ a { color: var(--accent); }
       <div class="field"><label for="${prefix}-kat">Kategorie</label><select id="${prefix}-kat">${opt(CATS.map(c => [c.key, c.label]), p.kat || 'sealed')}</select></div>
       <div class="field"><label for="${prefix}-spiel">Spiel</label><select id="${prefix}-spiel">${opt(GAMES.map(g => [g, GAME_LABEL[g]]), p.spiel || 'Magic')}</select></div>
       <div class="field"><label for="${prefix}-gruppe">Gruppe (optional)</label><input id="${prefix}-gruppe" value="${esc(p.gruppe)}" placeholder="z. B. Secret Lair" list="gruppen"></div>
+      <div class="field"><label for="${prefix}-ziel">Sammelziel (optional)</label><input id="${prefix}-ziel" value="${esc(p.ziel)}" placeholder="z. B. Schimmernde Pokémon" list="ziele"></div>
       <div class="field"><label for="${prefix}-details">Details</label><input id="${prefix}-details" value="${esc(p.details)}" placeholder="Sprache, Zustand, Foil …"></div>
       <div class="field"><label for="${prefix}-menge">Menge</label><input id="${prefix}-menge" inputmode="numeric" value="${esc(p.menge ?? 1)}"></div>
       <div class="field"><label for="${prefix}-einstand">Einstand pro Stück (€)</label><input id="${prefix}-einstand" inputmode="decimal" value="${typeof p.einstand === 'number' ? esc(String(p.einstand).replace('.', ',')) : ''}" placeholder="leer = erster Preis"></div>
@@ -630,13 +681,14 @@ a { color: var(--accent); }
       <div class="field" style="grid-column:1/-1"><label for="${prefix}-link">Link (mit deinen Filtern)</label><input id="${prefix}-link" type="url" value="${esc(p.link)}" placeholder="https://www.cardmarket.com/de/…"></div>
       <div class="field" style="grid-column:1/-1"><label for="${prefix}-notiz">Notiz</label><textarea id="${prefix}-notiz">${esc(p.notiz)}</textarea></div>
     </div>
+    <datalist id="ziele">${[...new Set(S.positions.map(x => x.ziel).filter(Boolean))].map(g => `<option value="${esc(g)}">`).join('')}</datalist>
     <datalist id="gruppen">${[...new Set(S.positions.map(x => x.gruppe).filter(Boolean))].map(g => `<option value="${esc(g)}">`).join('')}</datalist>`;
   }
   function readFields(prefix) {
     const v = id => document.getElementById(`${prefix}-${id}`).value.trim();
     const ein = num(v('einstand')), menge = num(v('menge'));
     return {
-      name: v('name'), kat: v('kat'), spiel: v('spiel'), gruppe: v('gruppe'), details: v('details'),
+      name: v('name'), kat: v('kat'), spiel: v('spiel'), gruppe: v('gruppe'), ziel: v('ziel'), details: v('details'),
       menge: isFinite(menge) && menge > 0 ? menge : 1, einstand: isFinite(ein) ? ein : null,
       intervall: v('intervall'), quelle: v('quelle'), link: v('link'), notiz: v('notiz'),
     };
@@ -650,6 +702,8 @@ a { color: var(--accent); }
         <div class="field"><label for="n-preis">Aktueller Preis pro Stück (€)</label><input id="n-preis" inputmode="decimal" placeholder="z. B. 129,90"></div>
         <div class="field"><label for="n-datum">Stand vom</label><input id="n-datum" type="date" value="${today()}"></div>
       </div>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="n-geplant">Noch nicht im Besitz (geplant)</label>
+      <div class="hint">Geplante Karten stehen unter Collections beim Sammelziel und zählen erst nach dem Kauf zum Depotwert.</div>
       <div class="hint">Ohne Einstand gilt der erste Preis als Einstand. Den echten Kaufpreis kannst du jederzeit nachtragen.</div>
       <div class="inline"><button class="btn primary" type="submit">Anlegen</button></div>
     </form>
@@ -671,6 +725,30 @@ a { color: var(--accent); }
   }
 
   // ---------- Detail-Blatt ----------
+  // Abgang: Art muss gewählt werden, danach erscheinen nur die passenden Felder. Dasselbe Formular dient zum Nachbearbeiten
+  function goneForm(p) {
+    const k = goneType(p), amt = v => isNum(v) ? esc(String(Math.round(v * 100) / 100).replace('.', ',')) : '';
+    const field = (art, id, label, v, ph = '') => `<div class="field" data-art="${art}"${k === art ? '' : ' hidden'}><label for="${id}">${label}</label><input class="price-in" id="${id}" inputmode="decimal" autocomplete="off" value="${amt(v)}" placeholder="${ph}"></div>`;
+    return `<form class="form" id="sh-gone"><h3 style="font-size:1rem">${k ? 'Abgang' : 'Abgang erfassen'}</h3>
+      <div class="inline"><div class="field"><label for="sh-gt">Was ist damit passiert?</label><select id="sh-gt" required>${k ? '' : '<option value="">Bitte wählen …</option>'}${Object.entries(GONE_LABEL).map(([v, l]) => `<option value="${v}"${v === k ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="field"><label for="sh-gd">Datum</label><input id="sh-gd" type="date" value="${esc(k ? goneDate(p) || '' : today())}"></div></div>
+      <div class="inline">
+        ${field('verkauft', 'sh-g-erloes', 'Erlös gesamt (€)', p.verkauf?.preis, 'freiwillig')}
+        ${field('gedraftet', 'sh-g-beitrag', 'Beiträge gesamt (€)', p.gedraftet?.erloes, 'leer = 0')}
+        ${field('sammlung', 'sh-g-karten', 'Einzelkarten gesamt (€)', p.sammlung?.karten)}
+        ${field('sammlung', 'sh-g-sealed', 'Sealed-Produkt gesamt (€)', sealedVal(p))}
+      </div>
+      <div class="hint" id="sh-g-hint">${k ? GONE_HINT[k] : 'Alle Abgänge kommen aus der Bilanz und bleiben unten im Depot sichtbar.'}</div>
+      <div class="inline"><button class="btn${k ? '' : ' primary'}" type="submit">${k ? 'Speichern' : 'Abgang eintragen'}</button>${k ? '<button class="btn" type="button" id="sh-unsell">Wieder in den Bestand</button>' : ''}</div>
+    </form>`;
+  }
+  function goneFigs(p) {
+    const k = goneType(p), a = goneAmount(p), gv = goneGv(p);
+    const fig = (l, v) => `<div class="fig"><span class="lab">${l}</span><span class="v num">${v}</span></div>`;
+    const name = { verkauft: 'Erlös', gedraftet: 'Beiträge', sammlung: 'Einzelkarten' }[k];
+    return (name ? fig(name, a != null ? eur.format(a) : '–') : '') + (k === 'sammlung' ? fig('Sealed-Wert', eur.format(sealedVal(p))) : '') + fig('Einsatz', eur.format(cost(p)))
+      + (k === 'gedraftet' || k === 'sammlung' ? fig('Plus/Minus', gv != null ? plText(gv, goneBase(p)) : '–') : '');
+  }
   const sheetRoot = document.getElementById('sheet-root');
   function openDetail(id) { S.detail = id; S.confirmDelete = false; renderSheet(); }
   function closeDetail() { S.detail = null; sheetRoot.innerHTML = ''; }
@@ -681,14 +759,21 @@ a { color: var(--accent); }
     const hist = entries(p).reverse();
     const f = p.link ? filtersFromLink(p.link) : [];
     sheetRoot.innerHTML = `<div class="sheet-bg" id="sheet-bg"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sh-t">
-      <div class="sheet-top"><div><div class="lab"><span class="dot ${esc(p.spiel)}"></span> ${esc(GAME_LABEL[p.spiel] || '')} · ${esc(CATS.find(c => c.key === p.kat)?.label || '')}${isSold(p) ? ' · ' + GONE[p.status] : ''}</div><h2 id="sh-t">${esc(p.name)}</h2></div><button class="x" id="sh-close" aria-label="Schließen">×</button></div>
+      <div class="sheet-top"><div><div class="lab"><span class="dot ${esc(p.spiel)}"></span> ${esc(GAME_LABEL[p.spiel] || '')} · ${esc(CATS.find(c => c.key === p.kat)?.label || '')}${isSold(p) ? ' · ' + GONE[goneType(p)] : isPlanned(p) ? ' · geplant' : ''}</div><h2 id="sh-t">${esc(p.name)}</h2></div><button class="x" id="sh-close" aria-label="Schließen">×</button></div>
       <div class="kv">
-        <div class="fig"><span class="lab">${isSold(p) ? 'Erlös' : 'Wert'}</span><span class="v num">${eur.format(isSold(p) ? proceeds(p) : w)}</span></div>
+        ${isPlanned(p) ? `<div class="fig"><span class="lab">Sammelziel</span><span class="v">${esc(zielOf(p))}</span></div>
+        <div class="fig"><span class="lab">seit erstem Preis</span><span class="v num">${l ? plText(w - e, e) : '–'}</span></div>` : isSold(p) ? goneFigs(p) : `<div class="fig"><span class="lab">Wert</span><span class="v num">${eur.format(w)}</span></div>
         <div class="fig"><span class="lab">Einsatz</span><span class="v num">${eur.format(e)}</span></div>
-        <div class="fig"><span class="lab">${isSold(p) && !inBilanz(p) ? 'G/V (nicht in Bilanz)' : isSold(p) ? 'G/V realisiert' : 'G/V offen'}</span><span class="v num">${plText((isSold(p) ? proceeds(p) : w) - e, e)}</span></div>
+        <div class="fig"><span class="lab">G/V offen</span><span class="v num">${plText(w - e, e)}</span></div>`}
         <div class="fig"><span class="lab">Letzter Preis</span><span class="v num">${l ? eur.format(l.v) : '–'}</span><span class="hint">${fmtD(l?.d)}</span></div>
       </div>
       ${p.link ? `<div class="inline"><a class="btn link" href="${esc(effLink(p.link))}" target="_blank" rel="noopener">${esc(p.quelle || 'Link')} öffnen ↗</a>${f.length ? `<span class="flt">${f.map(x => `<span>${esc(x)}</span>`).join('')}</span>` : ''}</div>` : ''}
+      ${isPlanned(p) ? `<form class="form" id="sh-buy"><h3 style="font-size:1rem">Gekauft?</h3>
+        <div class="inline"><div class="field"><label for="sh-bd">Kaufdatum</label><input id="sh-bd" type="date" value="${today()}"></div>
+          <div class="field"><label for="sh-bp">Kaufpreis pro Stück (€)</label><input class="price-in" id="sh-bp" inputmode="decimal"></div>
+          <div class="field"><label for="sh-bk">Ablegen unter</label><select id="sh-bk"><option value="single">Singles</option><option value="collection">Collections</option></select></div>
+          <button class="btn primary" type="submit">In den Bestand</button></div>
+        <div class="hint">Der Kaufpreis wird zum Einstand. Ab dem Kaufdatum zählt die Karte zum Depotwert.</div></form>` : ''}
       <div class="chart" id="sh-chart"></div>
       <form class="inline" id="sh-addprice">
         <div class="field"><label for="sh-p">Preis pro Stück (€)</label><input class="price-in" id="sh-p" inputmode="decimal"></div>
@@ -697,16 +782,7 @@ a { color: var(--accent); }
       </form>
       <div class="hist">${hist.length ? hist.map(([d, v]) => `<div class="hist-row"><span>${fmtD(d)}</span><span class="num">${eur.format(v)}</span><button type="button" data-delprice="${d}" aria-label="Preis vom ${fmtD(d)} löschen">löschen</button></div>`).join('') : '<div class="hist-row muted">Noch keine Preise.</div>'}</div>
       <form class="form" id="sh-edit"><h3 style="font-size:1rem">Angaben</h3>${fieldsHtml(p, 'e')}<div class="inline"><button class="btn primary" type="submit">Änderungen speichern</button></div></form>
-      ${isSold(p) ? `<form class="form" id="sh-gone"><h3 style="font-size:1rem">${esc(GONE[p.status][0].toUpperCase() + GONE[p.status].slice(1))}</h3>
-        <div class="hint">${isOpened(p) ? `Geöffnet ${goneDate(p) ? 'am ' + fmtD(goneDate(p)) : '(Datum unbekannt)'}. Steht zur Nachverfolgung in den Abgängen und zählt vorerst nicht zur Bilanz. Willst du die Karten weiter verfolgen, lege sie als Single oder Collection neu an.`
-          : isDrafted(p) ? `Gedraftet ${goneDate(p) ? 'am ' + fmtD(goneDate(p)) : '(Datum unbekannt)'}. Beiträge der Mitspieler ${eur.format(proceeds(p))}. Steht zur Nachverfolgung in den Abgängen und zählt vorerst nicht zur Bilanz.`
-          : `Verkauft am ${fmtD(goneDate(p))} für ${eur.format(proceeds(p))}. Der Gewinn oder Verlust steht hier zur Nachverfolgung und zählt nicht zur Bilanz.`}</div>
-        <div class="inline"><div class="field"><label for="sh-gd">Datum</label><input id="sh-gd" type="date" value="${esc(goneDate(p) || '')}"></div>${isOpened(p) ? '' : `<div class="field"><label for="sh-ga">${isDrafted(p) ? 'Beiträge (€)' : 'Erlös (€)'}</label><input class="price-in" id="sh-ga" inputmode="decimal" value="${esc(String(proceeds(p)).replace('.', ','))}"></div>`}<button class="btn" type="submit">Speichern</button><button class="btn" type="button" id="sh-unsell">Wieder in den Bestand</button></div>
-      </form>` : `<form class="form" id="sh-sell"><h3 style="font-size:1rem">Abgang erfassen</h3>
-        <div class="inline"><div class="field"><label for="sh-sd">Datum</label><input id="sh-sd" type="date" value="${today()}"></div><div class="field"><label for="sh-sp">Betrag gesamt (€)</label><input class="price-in" id="sh-sp" inputmode="decimal" placeholder="Erlös / Beiträge"></div></div>
-        <div class="inline"><button class="btn" type="submit">Als verkauft markieren</button>${p.kat === 'sealed' ? `<button class="btn" type="button" id="sh-draft">Als gedraftet markieren</button><button class="btn" type="button" id="sh-open">Als geöffnet markieren</button>` : ''}</div>
-        <div class="hint">Verkauft: Erlös nach Gebühren und Versand. ${p.kat === 'sealed' ? 'Gedraftet: Betrag = Beiträge der Mitspieler (leer = 0). Geöffnet: ohne Betrag. Alle Abgänge stehen zur Nachverfolgung da und zählen vorerst nicht zur Bilanz.' : ''}</div>
-      </form>`}
+      ${isPlanned(p) ? '' : `${p.gekauft && !isSold(p) ? `<div class="inline"><span class="hint">Gekauft am ${fmtD(p.gekauft.datum)}.</span><button class="btn" type="button" id="sh-unbuy">Kauf rückgängig (wieder geplant)</button></div>` : ''}${goneForm(p)}`}
       <div class="inline">${S.confirmDelete ? `<span>Position und Preisverlauf endgültig löschen?</span><button class="btn danger" id="sh-del-yes" type="button">Ja, löschen</button><button class="btn" id="sh-del-no" type="button">Abbrechen</button>` : `<button class="btn danger" id="sh-del" type="button">Position löschen</button>`}</div>
     </div></div>`;
     const ser = entries(p).map(([d, v]) => ({ d, wert: v * qty(p), einsatz: e, n: 1 }));
@@ -768,8 +844,8 @@ a { color: var(--accent); }
       const d = readFields('n');
       if (!d.name) { document.getElementById('n-name').focus(); toast('Bitte einen Namen eingeben'); return; }
       const pv = num(document.getElementById('n-preis').value), pd = document.getElementById('n-datum').value || today();
-      const docData = { ...d, preise: isFinite(pv) ? { [pd]: pv } : {}, status: 'bestand', erstellt: today() };
-      if (docData.einstand == null) delete docData.einstand;
+      const docData = { ...d, preise: isFinite(pv) ? { [pd]: pv } : {}, status: document.getElementById('n-geplant').checked ? 'geplant' : 'bestand', erstellt: today() };
+      if (docData.einstand == null || isPlanned(docData)) delete docData.einstand;
       const ok = await write(() => S.db.collection('positionen').add(docData), `„${d.name}“ angelegt`);
       if (ok) { f.reset(); document.getElementById('n-datum').value = today(); }
     }
@@ -784,9 +860,14 @@ a { color: var(--accent); }
     if (e.target.id === 'sh-del') { S.confirmDelete = true; renderSheet(); return; }
     if (e.target.id === 'sh-del-no') { S.confirmDelete = false; renderSheet(); return; }
     if (e.target.id === 'sh-del-yes') { if (await write(() => ref(id).delete(), 'Position gelöscht')) closeDetail(); return; }
-    if (e.target.id === 'sh-unsell') { await write(() => ref(id).update({ status: 'bestand', verkauf: null, geoeffnet: null, gedraftet: null }), 'Zurück im Bestand'); renderSheet(); }
-    if (e.target.id === 'sh-draft') { const d = document.getElementById('sh-sd').value || today(); const v = num(document.getElementById('sh-sp').value); await write(() => ref(id).update({ status: 'gedraftet', gedraftet: { datum: d, erloes: isFinite(v) && v > 0 ? v : 0 } }), 'Als gedraftet markiert'); renderSheet(); }
-    if (e.target.id === 'sh-open') { const d = document.getElementById('sh-sd').value || today(); await write(() => ref(id).update({ status: 'geoeffnet', geoeffnet: { datum: d } }), 'Als geöffnet markiert'); renderSheet(); }
+    if (e.target.id === 'sh-unsell') { await write(() => ref(id).update({ status: 'bestand', verkauf: null, geoeffnet: null, gedraftet: null, sammlung: null, anderweitig: null }), 'Zurück im Bestand'); renderSheet(); }
+    if (e.target.id === 'sh-unbuy') { await write(() => ref(id).update({ status: 'geplant', gekauft: null, einstand: null, kat: 'collection', intervall: 'monat' }), 'Wieder geplant'); renderSheet(); return; }
+  });
+  sheetRoot.addEventListener('change', e => {
+    if (e.target.id !== 'sh-gt') return;
+    const k = e.target.value;
+    sheetRoot.querySelectorAll('[data-art]').forEach(x => { x.hidden = x.dataset.art !== k; });
+    if (k) document.getElementById('sh-g-hint').textContent = GONE_HINT[k];
   });
   sheetRoot.addEventListener('submit', async e => {
     e.preventDefault();
@@ -800,17 +881,28 @@ a { color: var(--accent); }
       const d = readFields('e'); if (!d.name) { toast('Name fehlt'); return; }
       await write(() => ref(id).update(d), 'Gespeichert'); renderSheet();
     }
-    if (e.target.id === 'sh-sell') {
-      const v = num(document.getElementById('sh-sp').value), d = document.getElementById('sh-sd').value || today();
-      if (!isFinite(v) || v < 0) { toast('Bitte den Erlös eingeben'); return; }
-      await write(() => ref(id).update({ status: 'verkauft', verkauf: { preis: v, datum: d } }), 'Als verkauft markiert'); renderSheet();
+    if (e.target.id === 'sh-buy') {
+      const p = S.positions.find(x => x.id === id); if (!p) return;
+      const v = num(document.getElementById('sh-bp').value), d = document.getElementById('sh-bd').value || today(), kat = document.getElementById('sh-bk').value;
+      if (!isFinite(v) || v < 0) { document.getElementById('sh-bp').focus(); toast('Bitte den Kaufpreis eingeben'); return; }
+      const patch = { status: 'bestand', gekauft: { datum: d }, einstand: v, kat, intervall: kat === 'collection' ? 'monat' : 'woche' };
+      if (!lastAt(p)) patch.preise = { [d]: v };
+      await write(() => ref(id).update(patch), 'Im Bestand'); renderSheet();
     }
     if (e.target.id === 'sh-gone') {
       const p = S.positions.find(x => x.id === id); if (!p) return;
-      const d = document.getElementById('sh-gd').value || null;
-      const a = num(document.getElementById('sh-ga')?.value); const amt = isFinite(a) && a >= 0 ? a : proceeds(p);
-      const patch = isOpened(p) ? { geoeffnet: { datum: d } } : isDrafted(p) ? { gedraftet: { datum: d, erloes: amt } } : { verkauf: { preis: amt, datum: d || today() } };
-      await write(() => ref(id).update(patch), 'Datum gespeichert'); renderSheet();
+      const k = document.getElementById('sh-gt').value;
+      if (!GONE[k]) { document.getElementById('sh-gt').focus(); toast('Bitte auswählen, was damit passiert ist'); return; }
+      const datum = document.getElementById('sh-gd').value || null;
+      let bad = null;
+      const amount = i => { const el = document.getElementById(i); if (!el.value.trim()) return null; const v = num(el.value); if (!isFinite(v) || v < 0) { bad = bad || el; return null; } return v; };
+      const patch = { status: k, verkauf: null, gedraftet: null, sammlung: null, geoeffnet: null, anderweitig: null };
+      if (k === 'verkauft') patch.verkauf = { datum, preis: amount('sh-g-erloes') };
+      if (k === 'gedraftet') patch.gedraftet = { datum, erloes: amount('sh-g-beitrag') ?? 0 };
+      if (k === 'sammlung') patch.sammlung = { datum, karten: amount('sh-g-karten'), sealed: amount('sh-g-sealed') ?? sealedVal({ ...p, sammlung: null }) };
+      if (k === 'anderweitig') patch.anderweitig = { datum };
+      if (bad) { bad.focus(); toast('Bitte einen gültigen Betrag eingeben, z. B. 129,90'); return; }
+      await write(() => ref(id).update(patch), isSold(p) ? 'Abgang gespeichert' : `Abgang eingetragen: ${GONE_LABEL[k]}`); renderSheet();
     }
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.detail) closeDetail(); });
@@ -825,10 +917,10 @@ a { color: var(--accent); }
       data = JSON.stringify({ exportiert: stamp, positionen: S.positions, einstellungen: window.depotImport.einstellungen() }, null, 2);
       filename = `Sammelkarten-Depot ${stamp}.json`;
     } else {
-      const head = ['Kategorie', 'Spiel', 'Gruppe', 'Name', 'Details', 'Menge', 'Einstand/Stk', 'Letzter Preis/Stk', 'Preisdatum', 'Wert', 'G/V', 'Status', 'Erlös/Beiträge', 'Abgangsdatum', 'Link'];
+      const head = ['Kategorie', 'Spiel', 'Gruppe', 'Name', 'Details', 'Menge', 'Einstand/Stk', 'Letzter Preis/Stk', 'Preisdatum', 'Wert', 'G/V', 'Status', 'Erlös/Beiträge/Kartenwert', 'Abgangsdatum', 'Link', 'Sammelziel', 'Sealed-Wert bei Abgang', 'Plus/Minus Abgang'];
       const q = s => `"${String(s ?? '').replace(/"/g, '""')}"`;
       const n = v => v == null || v === '' ? '' : String(Math.round(v * 100) / 100).replace('.', ',');
-      const rows = S.positions.map(p => { const l = lastAt(p); return [CATS.find(c => c.key === p.kat)?.label, GAME_LABEL[p.spiel], p.gruppe, p.name, p.details, qty(p), n(cost(p) / qty(p)), n(l?.v), l?.d, n(value(p)), n(value(p) - cost(p)), p.status, isSold(p) ? n(proceeds(p)) : '', goneDate(p), effLink(p.link)].map(q).join(';'); });
+      const rows = S.positions.map(p => { const l = lastAt(p); return [CATS.find(c => c.key === p.kat)?.label, GAME_LABEL[p.spiel], p.gruppe, p.name, p.details, qty(p), isPlanned(p) ? '' : n(cost(p) / qty(p)), n(l?.v), l?.d, isPlanned(p) ? '' : n(value(p)), isHeld(p) ? n(value(p) - cost(p)) : '', GONE[goneType(p)] || p.status, isSold(p) ? n(goneAmount(p)) : '', isSold(p) ? goneDate(p) : '', effLink(p.link), zielOf(p), goneType(p) === 'sammlung' ? n(sealedVal(p)) : '', n(goneGv(p))].map(q).join(';'); });
       data = '﻿' + [head.map(q).join(';'), ...rows].join('\r\n');
       filename = `Sammelkarten-Depot ${stamp}.csv`;
     }
@@ -857,7 +949,7 @@ a { color: var(--accent); }
     db.collection('positionen').onSnapshot(snap => {
       S.positions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       S.loaded = true;
-      conn.textContent = `${S.positions.filter(p => !isSold(p)).length} Positionen`;
+      conn.textContent = `${S.positions.filter(isHeld).length} Positionen`;
       render();
       if (S.detail && !sheetRoot.contains(document.activeElement)) renderSheet();
     }, err => {
